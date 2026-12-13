@@ -1,0 +1,45 @@
+{
+  "case_id": "example-aggregate-table-01",
+  "note": "Illustrative input only. Values are synthetic and are not a test case or an answer.",
+  "workorder": "Clean the transcribed aggregate table against the data dictionary: keep every row, flag missing/invalid cells, normalise units to the dictionary base unit, group duplicate sample records, and write a quality report whose numbers match the cleaned table.",
+  "output_contract": {
+    "case_id": "identifier of the case being processed",
+    "cleaned_table": "path to the cleaned table",
+    "quality_report": "path to the quality report",
+    "field_issues": "path to the field level issue inventory",
+    "cleaning_rules": "rules applied with counts",
+    "status": "ok or partial"
+  },
+  "data_dictionary": {
+    "sample_id": {"type": "string", "description": "sample identifier, true key", "primary_key": true},
+    "analyte": {"type": "string", "description": "measured species"},
+    "concentration": {"type": "number", "unit": "mg/L", "min": 0, "max": 500,
+                      "description": "mass concentration, base unit mg/L"},
+    "temperature": {"type": "number", "unit": "C", "min": -10, "max": 60},
+    "replicate": {"type": "integer", "min": 1, "max": 9},
+    "measured_on": {"type": "date", "description": "measurement date, ISO 8601 preferred"},
+    "remark": {"type": "string", "allowed": ["ok", "rerun", "suspect"]}
+  },
+  "qc_rules": [
+    {"action": "flag_not_impute", "target": "*", "rule": "never fill or infer a missing or sentinel value"},
+    {"action": "flag_sentinel", "target": "concentration", "rule": "-999 family values are storage sentinels, not measurements"},
+    {"action": "flag_below_lod", "target": "concentration", "rule": "values written as <x are upper bounds, keep the limit"},
+    {"action": "unit_normalise", "target": ["concentration", "temperature"], "rule": "convert to the dictionary base unit and record the factor"},
+    {"action": "group_duplicates", "target": "sample_id", "rule": "case/space variants are the same sample"}
+  ],
+  "tables": {
+    "measurements": [
+      {"sample_id": "S-001", "analyte": "NO3-", "concentration": "12.5 mg/L", "temperature": "25.0 C", "replicate": 1, "measured_on": "2026-03-01", "remark": "ok"},
+      {"sample_id": "s-001 ", "analyte": "NO3-", "concentration": "12.50", "temperature": "298.15 K", "replicate": 1, "measured_on": "2026/03/01", "remark": "ok"},
+      {"sample_id": "S-002", "analyte": "NO3-", "concentration": "0.3 μg/mL", "temperature": "", "replicate": 2, "measured_on": "01/03/2026", "remark": "ok"},
+      {"sample_id": "S-003", "analyte": "PO4-", "concentration": "-999", "temperature": "NA", "replicate": 2, "measured_on": "2026-03-02", "remark": "rerun"},
+      {"sample_id": "S-004", "analyte": "PO4-", "concentration": "<0.05", "temperature": "22.4 C", "replicate": 3, "measured_on": "2026-03-02", "remark": "ok"},
+      {"sample_id": "S-005", "analyte": "PO4-", "concentration": "1,234.5", "temperature": "21.0 C", "replicate": 3, "measured_on": "2026-03-03", "remark": "suspect"},
+      {"sample_id": "S-006", "analyte": "NH4+", "concentration": "1.5e-2", "temperature": "１９.８ C", "replicate": 4, "measured_on": "2026-03-03", "remark": "ok"},
+      {"sample_id": "S-007", "analyte": "NH4+", "concentration": "12.3 ± 0.4", "temperature": "未检测", "replicate": 4, "measured_on": "2026-03-04", "remark": "ok"},
+      {"sample_id": "S-008", "analyte": "NH4+", "concentration": "n.d.", "temperature": "18.2 C", "replicate": 5, "measured_on": "2026-03-04", "remark": "ok"},
+      {"sample_id": "S-009", "analyte": "SO4-", "concentration": "0", "temperature": "20.0 C", "replicate": 5, "measured_on": "2026-03-05", "remark": "ok"},
+      {"sample_id": "S-010", "analyte": "SO4-", "concentration": "abc", "temperature": "20.0 C", "replicate": 6, "measured_on": "2026-03-05", "remark": "¿robad?"}
+    ]
+  }
+}
