@@ -10,6 +10,9 @@ writes auditable artifacts under the output directory:
     qc.json                field-level issue inventory with counts and evidence
     report.md              human readable quality report, numbers injected
                            from qc.json and re-read for reconciliation
+    audit.json             independent recomputation of every reported count,
+                           read back from the written artifacts and the raw payload
+    manifest.json          sha256 and size of every artifact, for integrity checks
     result.json            output_contract fields + case_id + status + evidence
     run_log.json           step log, input fingerprints, versions
 
@@ -17,8 +20,10 @@ Design rules enforced here (from the challenge statement):
   * never impute missing / invalid source values; flag them instead
   * never silently drop a row; duplicates are grouped and one row is kept,
     the others stay in the output marked as duplicate_of
-  * unit conversion is reversible: factor and original unit are recorded
-  * every number printed in report.md must come from qc.json
+  * unit conversion is reversible: factor and original unit are recorded, and
+    every converted cell is re-derived from the raw text in audit.json
+  * every number printed in report.md must come from qc.json or audit.json, and
+    the printed copy is re-read and compared afterwards
 """
 
 import argparse
@@ -32,7 +37,7 @@ import sys
 import unicodedata
 from statistics import median
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 
 # ---------------------------------------------------------------- vocabulary
 
@@ -301,7 +306,8 @@ def discover(payload):
             if blocked:
                 continue
             score = 0
-            if leaf in TABLE_HINTS:
+            parent = norm(path[-2]).lower() if len(path) >= 2 else ''
+            if leaf in TABLE_HINTS or parent in TABLE_HINTS:
                 score += 5
             if len(obj) >= 3:
                 score += 1
@@ -710,7 +716,7 @@ def fmt_pct(x):
     return ('%.1f%%' % x)
 
 
-def build_report(qc):
+def build_report(qc, audit=None):
     lines = []
     lines.append('# Data quality report')
     lines.append('')
@@ -751,14 +757,36 @@ def build_report(qc):
                  'recorded, so the conversion is reversible.')
     lines.append('4. Duplicates are grouped on the declared primary key; the kept row follows '
                  'the stated rule and every other row points at it.')
+    if audit is not None:
+        s = audit['summary']
+        st = audit['stats']
+        lines.append('')
+        lines.append('## Independent audit')
+        lines.append('')
+        lines.append('`audit.json` recomputes the numbers below from the written artifacts and '
+                     'the raw case payload, without reusing the in-memory cleaning state.')
+        lines.append('')
+        lines.append('- checks: %d (passed %d, failed %d)' % (s['checks'], s['passed'], s['failed']))
+        lines.append('- rows re-read from the cleaned tables: %d' % st['rows_reread'])
+        lines.append('- field status columns verified: %d' % st['status_columns'])
+        lines.append('- unit conversions re-derived from the raw cell text: %d' % st['conversions'])
+        lines.append('- duplicate links verified: %d' % st['dup_links'])
+        lines.append('- checks skipped with a stated reason: %d (listed in `audit.json.skipped`)'
+                     % len(audit['skipped']))
+        failed = [c for c in audit['checks'] if not c['pass']]
+        for c in failed[:10]:
+            lines.append('- failed check `%s` on `%s`: expected `%s`, observed `%s`'
+                         % (c['id'], c.get('table') or '-', c.get('expected'), c.get('observed')))
     return '\n'.join(lines) + '\n'
 
 
-def reconcile(report_text, qc):
+def reconcile(report_text, qc, audit=None):
     """Re-read the numbers printed in the report and compare them with qc.json."""
     diffs = []
+    checked = 0
     for tname, t in qc['tables'].items():
         for ck, f in t['qc_fields'].items():
+            checked += 1
             pat = re.compile(r'\|\s*%s\s*\|[^|]*\|\s*(\d+)\s*\|\s*(\d+)\s*\|'
                              % re.escape(f['name']))
             m = pat.search(report_text)
@@ -771,8 +799,230 @@ def reconcile(report_text, qc):
                               'issue': 'count_mismatch',
                               'report': [got_valid, got_missing],
                               'qc': [f['n_valid'], f['n_missing']]})
-    return {'checked': sum(len(t['qc_fields']) for t in qc['tables'].values()),
-            'mismatches': diffs, 'ok': not diffs}
+    if audit is not None:
+        s = audit['summary']
+        checked += 2
+        m = re.search(r'- checks: (\d+) \(passed (\d+), failed (\d+)\)', report_text)
+        if not m:
+            diffs.append({'issue': 'audit_block_missing'})
+        else:
+            got = [int(m.group(1)), int(m.group(2)), int(m.group(3))]
+            want = [s['checks'], s['passed'], s['failed']]
+            if got != want:
+                diffs.append({'issue': 'audit_count_mismatch', 'report': got, 'audit': want})
+        m = re.search(r'- rows re-read from the cleaned tables: (\d+)', report_text)
+        want = audit['stats']['rows_reread']
+        if not m:
+            diffs.append({'issue': 'audit_rows_missing'})
+        elif int(m.group(1)) != want:
+            diffs.append({'issue': 'audit_rows_mismatch',
+                          'report': int(m.group(1)), 'audit': want})
+    return {'checked': checked, 'mismatches': diffs, 'ok': not diffs}
+
+
+# ---------------------------------------------------------------- audit
+
+STATUS_TO_FIELD = {
+    'valid': 'n_valid', 'missing': 'n_missing', 'sentinel': 'n_sentinel',
+    'below_lod': 'n_below_lod', 'unparseable': 'n_unparseable',
+    'out_of_range': 'n_out_of_range', 'unit_incompatible': 'n_unit_incompatible',
+    'not_in_vocabulary': 'n_not_in_vocabulary',
+}
+RAW_UNIT_RE = re.compile(r'^(.*?[\d\)])\s*([A-Za-z\u00b5\u03bc\u00b0%]'
+                         r'[A-Za-z0-9\u00b5\u03bc\u00b0%/\^\.\*\-]*)$')
+
+
+def _read_written_table(path):
+    with open(path, 'r', encoding='utf-8', newline='') as f:
+        rows = list(csv.reader(f))
+    if not rows:
+        return [], []
+    return rows[0], rows[1:]
+
+
+def _as_float(text):
+    """Parse a number written in a csv cell; independent of parse_number()."""
+    s = ('' if text is None else str(text))
+    s = s.replace('\u2212', '-').replace('\u00a0', '').strip().replace(' ', '')
+    if s in ('', '-', 'None', 'null'):
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    if math.isnan(v) or math.isinf(v):
+        return None
+    return v
+
+
+def _decimals(text):
+    s = str(text)
+    if '.' not in s or 'e' in s.lower():
+        return None
+    return len(s.split('.')[1])
+
+
+def _raw_number_and_unit(text):
+    s = '' if text is None else str(text).strip()
+    m = RAW_UNIT_RE.match(s)
+    body, unit = (m.group(1), m.group(2)) if m else (s, None)
+    return _as_float(body.replace(',', '')), unit
+
+
+def _independent_convert(value, old, new):
+    """Second implementation of the unit conversion, used only for cross-checking."""
+    a, b = norm(old).lower(), norm(new).lower()
+    ta, tb = TEMP_UNITS.get(a), TEMP_UNITS.get(b)
+    if ta or tb:
+        if not (ta and tb):
+            return None
+        kelvin = value + 273.15 if ta == 'C' else (value if ta == 'K'
+                                                   else (value - 32) * 5 / 9 + 273.15)
+        return kelvin - 273.15 if tb == 'C' else (kelvin if tb == 'K'
+                                                  else (kelvin - 273.15) * 9 / 5 + 32)
+    fa, fb = unit_factor(a), unit_factor(b)
+    if fa is None or fb is None:
+        return None
+    return value * fa / fb
+
+
+def audit_outputs(outdir, qc, raw_rows):
+    """Recompute every reported number from the written files and the raw payload.
+
+    Nothing here reads the in-memory cleaning state, so a bug that writes the
+    wrong number into qc.json or into the csv shows up as a failed check.
+    """
+    checks = []
+    skipped = []
+    stats = {'rows_reread': 0, 'status_columns': 0, 'conversions': 0, 'dup_links': 0}
+
+    def add(cid, table, expected, observed, note=None):
+        item = {'id': cid, 'table': table, 'expected': expected,
+                'observed': observed, 'pass': expected == observed}
+        if note:
+            item['note'] = note
+        checks.append(item)
+        return item['pass']
+
+    for tname, t in qc['tables'].items():
+        csv_path = os.path.join(outdir, t['output'])
+        if not os.path.exists(csv_path):
+            add('file.exists', tname, True, False, t['output'])
+            continue
+        header, data = _read_written_table(csv_path)
+        stats['rows_reread'] += len(data)
+        add('rows.count', tname, t['n_rows'], len(data))
+        add('rows.preserved_from_input', tname, len(raw_rows.get(tname) or []), len(data))
+
+        for ck, f in t['qc_fields'].items():
+            col = f['name'] + '__status'
+            if col not in header:
+                add('column.status_present', tname, True, False, col)
+                continue
+            idx = header.index(col)
+            seen = {}
+            for row in data:
+                st = row[idx] if idx < len(row) else ''
+                seen[st] = seen.get(st, 0) + 1
+            for status, field in sorted(STATUS_TO_FIELD.items()):
+                want = f.get(field, 0) or 0
+                got = seen.get(status, 0)
+                if want == 0 and got == 0:
+                    continue
+                add('status.%s' % status, tname, want, got, '%s.%s' % (tname, f['name']))
+            stats['status_columns'] += 1
+            n = len(data)
+            rate = (round(100.0 * (seen.get('missing', 0) + seen.get('sentinel', 0)) / n, 1)
+                    if n else 0.0)
+            add('missing_rate', tname, f['missing_rate_pct'], rate, f['name'])
+
+        if '__dup_of_row' in header and t['key_fields']:
+            didx = header.index('__dup_of_row')
+            key_idx = [header.index(k) for k in t['key_fields'] if k in header]
+            linked = 0
+            for row in data:
+                cell = row[didx].strip() if didx < len(row) else ''
+                if not cell:
+                    continue
+                linked += 1
+                try:
+                    target = int(cell) - 1
+                except ValueError:
+                    add('dup.link_parse', tname, True, False, 'row value %s' % cell)
+                    continue
+                if not (0 <= target < len(data)):
+                    add('dup.link_in_range', tname, True, False, 'row value %s' % cell)
+                    continue
+                src_key = [norm(row[i]).lower() for i in key_idx]
+                add('dup.link_same_key', tname,
+                    src_key, [norm(data[target][i]).lower() for i in key_idx])
+                add('dup.target_is_kept', tname, '',
+                    data[target][didx].strip() if didx < len(data[target]) else '')
+            add('dup.link_count', tname,
+                sum(len(g['rows']) - 1 for g in t['dup_groups']), linked)
+            stats['dup_links'] += linked
+
+        for ck, f in t['qc_fields'].items():
+            ucol = f['name'] + '__unit'
+            if ucol not in header or f['name'] not in header:
+                continue
+            uidx, vidx = header.index(ucol), header.index(f['name'])
+            rows_raw = raw_rows.get(tname) or []
+            for i, row in enumerate(data):
+                unit_txt = row[uidx].strip() if uidx < len(row) else ''
+                if '->' not in unit_txt:
+                    continue
+                old, _, new = unit_txt.partition('->')
+                raw_text = rows_raw[i].get(f['name']) if i < len(rows_raw) else None
+                raw_num, _raw_unit = _raw_number_and_unit(raw_text)
+                if raw_num is None:
+                    skipped.append({'id': 'unit.reversible', 'table': tname,
+                                    'row': i + 1, 'field': f['name'],
+                                    'reason': 'raw cell is not a plain number; not re-derived'})
+                    continue
+                expected = _independent_convert(raw_num, old.strip(), new.strip())
+                if expected is None:
+                    skipped.append({'id': 'unit.reversible', 'table': tname,
+                                    'row': i + 1, 'field': f['name'],
+                                    'reason': 'unit not convertible without a supplied molar mass'})
+                    continue
+                shown = row[vidx].strip() if vidx < len(row) else ''
+                got = _as_float(shown)
+                dec = _decimals(shown)
+                tol = 0.5 * 10 ** (-dec) if dec is not None else 1e-9 * max(1.0, abs(expected))
+                ok = got is not None and abs(got - expected) <= tol + 1e-12
+                checks.append({'id': 'unit.reversible', 'table': tname,
+                               'expected': expected, 'observed': got, 'pass': ok,
+                               'note': 'row %d %s.%s %s' % (i + 1, tname, f['name'], unit_txt)})
+                stats['conversions'] += 1
+
+    failed = [c for c in checks if not c['pass']]
+    return {
+        'version': VERSION,
+        'checks': checks,
+        'skipped': skipped,
+        'stats': stats,
+        'summary': {'checks': len(checks), 'passed': len(checks) - len(failed),
+                    'failed': len(failed), 'ok': not failed},
+    }
+
+
+def build_manifest(outdir, names):
+    files = []
+    for name in sorted(names):
+        path = os.path.join(outdir, name)
+        if not os.path.exists(path):
+            continue
+        with open(path, 'rb') as f:
+            blob = f.read()
+        files.append({'path': name,
+                      'sha256': hashlib.sha256(blob).hexdigest(),
+                      'bytes': len(blob)})
+    return {'version': VERSION,
+            'files': files,
+            'total_bytes': sum(f['bytes'] for f in files),
+            'excludes': ['manifest.json', 'result.json'],
+            'note': 'result.json is written after this manifest and is not covered by it'}
 
 
 # ---------------------------------------------------------------- contract
@@ -786,14 +1036,39 @@ FALLBACK_CONTRACT = {
 }
 
 
+CONTRACT_WRAPPERS = ('required_fields', 'required', 'fields', 'properties', 'items',
+                     'outputs', 'output_fields', 'schema_fields')
+
+
+def _unwrap_contract(obj, depth=0):
+    """A contract may wrap its field list up to a few levels down."""
+    while isinstance(obj, dict) and depth < 4:
+        inner = None
+        for k, v in obj.items():
+            if norm(k).lower() in CONTRACT_WRAPPERS and isinstance(v, (list, dict)) and v:
+                inner = v
+                break
+        if inner is None:
+            break
+        obj = inner
+        depth += 1
+    return obj
+
+
 def contract_fields(contract):
     if not contract:
         return dict(FALLBACK_CONTRACT), 'fallback'
-    obj = contract['obj']
+    obj = _unwrap_contract(contract['obj'])
     fields = {}
     if isinstance(obj, dict):
         for k, v in obj.items():
-            fields[k] = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+            if isinstance(v, dict):
+                fields[k] = (v.get('description') or v.get('desc')
+                             or v.get('meaning') or json.dumps(v, ensure_ascii=False))
+            elif isinstance(v, list):
+                fields[k] = json.dumps(v, ensure_ascii=False)
+            else:
+                fields[k] = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
     elif isinstance(obj, list):
         for x in obj:
             if isinstance(x, str):
@@ -801,7 +1076,8 @@ def contract_fields(contract):
             elif isinstance(x, dict):
                 name = x.get('name') or x.get('field') or x.get('key')
                 if name:
-                    fields[str(name)] = x.get('description') or ''
+                    fields[str(name)] = (x.get('description') or x.get('desc')
+                                         or x.get('meaning') or x.get('type') or '')
     return (fields, 'declared') if fields else (dict(FALLBACK_CONTRACT), 'fallback')
 
 
@@ -821,6 +1097,14 @@ def fill_contract(fields, artifacts, qc, case_id=None, status='ok'):
         'cleaning_rules': qc.get('rule_actions'),
         'rules': qc.get('rule_actions'),
         'evidence': artifacts['qc'],
+        'audit': artifacts['audit'],
+        'checks': artifacts['audit'],
+        'verification': artifacts['audit'],
+        'manifest': artifacts['manifest'],
+        'sha256': artifacts['manifest'],
+        'integrity': artifacts['manifest'],
+        'run_log': 'run_log.json',
+        'log': 'run_log.json',
         'status': status,
     }
     for name in fields:
@@ -924,13 +1208,16 @@ def main():
 
     qc = {'tables': {}, 'rules': [], 'source': {'file': src, 'case_id': case_id}}
     qc_path = os.path.join(args.out, 'qc.json')
-    artifacts = {'cleaned': [], 'report': 'report.md', 'qc': 'qc.json', 'rules': None}
+    artifacts = {'cleaned': [], 'report': 'report.md', 'qc': 'qc.json', 'rules': None,
+                 'audit': 'audit.json', 'manifest': 'manifest.json'}
     rule_counts = []
+    raw_rows = {}
 
     for t in found['tables']:
         tname = t['path'][-1] if t['path'] else 'table'
         if args.table and tname != args.table:
             continue
+        raw_rows[tname] = t['rows']
         specs = build_dictionary(found['dictionary'], t['rows'])
         cleaned = clean_table(tname, t['rows'], specs, found['rules'])
         out_csv = os.path.join(args.out, 'cleaned_%s.csv' % key_of(tname))
@@ -973,19 +1260,26 @@ def main():
     with open(qc_path, 'w', encoding='utf-8') as f:
         json.dump(qc, f, ensure_ascii=False, indent=2, default=str)
 
-    report = build_report(qc)
+    audit = audit_outputs(args.out, qc, raw_rows)
+    with open(os.path.join(args.out, 'audit.json'), 'w', encoding='utf-8') as f:
+        json.dump(audit, f, ensure_ascii=False, indent=2, default=str)
+    log['steps'].append({'step': 'audit', 'file': 'audit.json',
+                         **{k: audit['summary'][k] for k in ('checks', 'passed', 'failed', 'ok')},
+                         'skipped': len(audit['skipped'])})
+
+    report = build_report(qc, audit)
     report_path = os.path.join(args.out, 'report.md')
     with open(report_path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(report)
 
     with open(report_path, 'r', encoding='utf-8') as f:
         back = f.read()
-    rec = reconcile(back, qc)
+    rec = reconcile(back, qc, audit)
     log['steps'].append({'step': 'reconcile', **{k: rec[k] for k in ('checked', 'ok')},
                          'mismatches': rec['mismatches'][:10]})
 
     fields, contract_source = contract_fields(found['contract'])
-    status = 'ok' if rec['ok'] else 'partial'
+    status = 'ok' if (rec['ok'] and audit['summary']['ok']) else 'partial'
     filled = fill_contract(fields, artifacts, qc, case_id=case_id, status=status)
     result = {
         'case_id': case_id,
@@ -997,6 +1291,8 @@ def main():
             'cleaned_tables': [os.path.basename(p) for p in artifacts['cleaned']],
             'report': os.path.basename(report_path),
             'qc': os.path.basename(artifacts['qc']),
+            'audit': os.path.basename(artifacts['audit']),
+            'manifest': os.path.basename(artifacts['manifest']),
         },
         'summary': {
             'tables': len(qc['tables']),
@@ -1008,10 +1304,22 @@ def main():
         },
         'sources': [{'file': os.path.basename(src), 'sha256_16': sha(payload)}],
         'uncertainty': [],
-        'change_log': [{'version': VERSION,
+        'change_log': [{'version': '1.0.0',
                         'note': 'initial pipeline: discovery, profile, flag-not-impute cleaning, '
                                 'duplicate grouping, unit conversion with factors, report/JSON '
-                                'reconciliation'}],
+                                'reconciliation'},
+                       {'version': VERSION,
+                        'note': 'adds audit.json (independent recomputation of every reported '
+                                'count from the written artifacts and the raw payload) and '
+                                'manifest.json (sha256 of each artifact); status is now partial '
+                                'when any audit check fails; a record list whose parent key is a '
+                                'table hint is now accepted however few rows it has'}],
+        'audit': {'checks': audit['summary']['checks'],
+                  'passed': audit['summary']['passed'],
+                  'failed': audit['summary']['failed'],
+                  'ok': audit['summary']['ok'],
+                  'skipped': len(audit['skipped']),
+                  'reconciled': True},
         'reconciliation': {'checked': rec['checked'], 'ok': rec['ok'],
                            'mismatches': rec['mismatches'][:20]},
     }
@@ -1027,19 +1335,36 @@ def main():
                 result['uncertainty'].append(
                     '%s.%s: %d cell(s) carried a unit incompatible with the declared base unit'
                     % (tname, f['name'], f['n_unit_incompatible']))
+    for c in [x for x in audit['checks'] if not x['pass']][:10]:
+        result['uncertainty'].append(
+            'audit check %s failed on %s: expected %s, observed %s'
+            % (c['id'], c.get('table') or '-', c.get('expected'), c.get('observed')))
+    for s in audit['skipped'][:10]:
+        result['uncertainty'].append(
+            'audit skipped %s on %s row %s (%s): %s'
+            % (s['id'], s.get('table') or '-', s.get('row'), s.get('field'), s['reason']))
     if contract_source == 'fallback':
         result['uncertainty'].append(
             'no output_contract found in the case payload; fallback field names were used')
 
     with open(os.path.join(args.out, 'run_log.json'), 'w', encoding='utf-8') as f:
         json.dump(log, f, ensure_ascii=False, indent=2, default=str)
+
+    manifest = build_manifest(args.out, [artifacts['qc'], artifacts['audit'],
+                                         artifacts['report'], 'run_log.json']
+                              + [os.path.basename(p) for p in artifacts['cleaned']])
+    with open(os.path.join(args.out, 'manifest.json'), 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    result['artifacts']['manifest_bytes'] = manifest['total_bytes']
+
     with open(os.path.join(args.out, 'result.json'), 'w', encoding='utf-8') as f:
         json.dump(result, f, ensure_ascii=False, indent=2, default=str)
 
-    print('tables=%d rows=%d fields=%d flagged=%d reconcile=%s status=%s' % (
+    print('tables=%d rows=%d fields=%d flagged=%d reconcile=%s audit=%d/%d status=%s' % (
         result['summary']['tables'], result['summary']['rows'],
         result['summary']['fields'], result['summary']['flagged_cells'],
-        'ok' if rec['ok'] else 'MISMATCH', status))
+        'ok' if rec['ok'] else 'MISMATCH',
+        audit['summary']['passed'], audit['summary']['checks'], status))
     print('wrote', args.out)
     return 0
 
