@@ -37,7 +37,9 @@ python3 /skills/weekly-skill/scripts/clean_pipeline.py --input /input/case.json 
 2. **不删行**。每一条输入行都在输出里，重复组内保留一行，其余行通过 `__dup_of_row` 指回保留行，保留规则（非空字段最多 → 修复次数最少 → 最早出现）写在报告里。
 3. **换算可逆**。`<c>__unit` 记成 `μg/mL->mg/L`，因子同时记录，任何换算都能倒推回去。精度按原始小数位保留，科学计数法不会因为按位格式化而退化成 0。
 
-**它怎么保证报告可信**：`report.md` 的数字全部从 `qc.json` 注入，写完后**再读回来**逐字段比对，比对结果写进 `result.json.reconciliation`（本次 7 个字段行，0 处不一致）。也就是说"报告与结果表一致"不是承诺，是一个可检查的字段。
+**它怎么保证报告可信**：`report.md` 的数字全部从 `qc.json` 注入，写完后**再读回来**逐字段比对，比对结果写进 `result.json.reconciliation`（本次 9 项检查，0 处不一致）。也就是说"报告与结果表一致"不是承诺，是一个可检查的字段。
+
+**它怎么让别人能独立复算**：`audit.json` 不读内存里的清洗状态，而是重新打开写好的 `cleaned_<table>.csv`，把 `<c>__status` 列重新数一遍、把每个换算过的单元格从原始文本用第二套实现重新算一遍、把每个 `__dup_of_row` 链接回到保留行核对主键。示例数据上共 28 条断言（行数、每字段每判定计数、缺失率、2 处单位换算可逆、1 条重复链接），全部通过；任一条不过，`status` 自动降为 `partial` 并把失败的 check id 写进 `uncertainty`。`manifest.json` 再给每个产物记 `sha256` 与字节数，用来证明重跑逐字节一致。
 
 ## 好效果
 
@@ -49,10 +51,10 @@ python3 /skills/weekly-skill/scripts/clean_pipeline.py --input /input/case.json 
 | 用列均值填补缺失，掩盖"未检测" | 不填补，加标记 | `summary.imputed_cells == 0` |
 | 只删完全相同的整行 | 按声明的真实主键规范化后成组 | `qc.json.dup_groups[].rows` |
 | 单位换算丢精度或直接覆盖原值 | 转基准单位并记录 `old->new` 与因子 | `__unit` 列 |
-| 报告数字与结果表不一致 | 生成后回读比对 | `result.json.reconciliation` |
-| 每次运行结果略有不同 | 无时钟、无随机、无网络，输出字节稳定 | 同输入跑两次 diff |
+| 报告数字与结果表不一致 | 生成后回读比对，再由 `audit.json` 独立重算 | `result.json.reconciliation` 与 `result.json.audit` |
+| 每次运行结果略有不同 | 无时钟、无随机、无网络，输出字节稳定 | 同输入跑两次 diff，对照 `manifest.json` 的 sha256 |
 
-**可复现性**：同一份 `example/case_sample.json` 连续跑两次，`cleaned_measurements.csv`、`qc.json`、`report.md` 逐字节相同。这是"稳定性"这一项唯一诚实的证明方式。
+**可复现性**：同一份 `example/case_sample.json` 连续跑两次，`cleaned_measurements.csv`、`qc.json`、`report.md`、`audit.json` 与 `run_log.json` 五个产物逐字节相同，`manifest.json` 的 sha256 两次一致。这是"稳定性"这一项唯一诚实的证明方式。
 
 **资源与边界**：内核 1 个文件、零第三方依赖、单次运行不到 1 秒；元/质量浓度换算需要摩尔质量时，若字典未提供则标记而不猜测；`03/04/2026` 这类双向歧义日期会记为 `dmy:ambiguous_assumed`，把假设留在结果里而不是藏起来。
 
